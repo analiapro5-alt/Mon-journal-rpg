@@ -1187,7 +1187,6 @@ export async function PATCH(request: Request, { params }: Params) {
     if (body.missionId === null) {
       patch.missionId = null;
     } else {
-      if (existing.kind !== "ponctuelle") return jsonError("Un rituel ne se rattache pas à une mission.");
       const missionId = await existingMissionId(body.missionId);
       if (!missionId) return jsonError("Mission introuvable.", 404);
       patch.missionId = missionId;
@@ -1284,8 +1283,8 @@ export async function POST(request: Request) {
   const dueDate = isDateString(body.dueDate) ? body.dueDate : null;
   const steps = parseLines(body.steps, 160);
   const missionId = await existingMissionId(body.missionId);
-  // Une action rattachée à une mission est toujours ponctuelle.
-  const kind = missionId ? "ponctuelle" : isKind(body.kind) ? body.kind : "ponctuelle";
+  // Une mission peut contenir des actions et des rituels.
+  const kind = isKind(body.kind) ? body.kind : "ponctuelle";
 
   const [quest] = await db
     .insert(quests)
@@ -1306,6 +1305,21 @@ export async function POST(request: Request) {
   if (missionId) await syncMission(missionId, readDate(body.date));
 
   return Response.json({ ok: true, id: quest.id } satisfies ApiResult);
+}
+</script>
+<script type="text/plain" id="m:app/api/reorder/route">
+import { eq } from "drizzle-orm";
+import { db } from "@/db";
+import { missions, projects, questSteps, quests } from "@/db/schema";
+
+export async function POST(request: Request) {
+  const body = await request.json();
+  const table = { steps: questSteps, quests, missions, projects }[body.type as "steps"];
+  if (!table || !Array.isArray(body.ids)) return Response.json({ error: "Ordre invalide." }, { status: 400 });
+  for (const [position, id] of body.ids.entries()) {
+    await db.update(table).set({ position }).where(eq(table.id, id));
+  }
+  return Response.json({ ok: true });
 }
 </script>
 <script type="text/plain" id="m:app/api/rewards/[id]/buy/route">
@@ -2146,6 +2160,7 @@ import { removeEntity } from "./Detail";
 import { EditPanel, actionTarget } from "./EditPanel";
 import { TodayToggle } from "./TodayToggle";
 import { IconButton, StepsChecklist } from "./ui";
+import { Reorder } from "./Reorder";
 
 /** Actions d'une Mission : cocher, épingler, modifier au crayon, supprimer. */
 export function ChildActions({
@@ -2162,7 +2177,7 @@ export function ChildActions({
   const { state, act } = ctx;
   const [editingId, setEditingId] = useState<number | null>(null);
   const editing = actions.find((a) => a.id === editingId);
-  const rows: Step[] = actions.map((a) => ({ id: a.id, questId: 0, title: a.title, done: a.done }));
+  const rows: Step[] = actions.map((a) => ({ id: a.id, questId: 0, title: a.kind === "quotidienne" ? `↻ ${a.title}` : a.title, done: a.done }));
 
   async function toggle(row: Step) {
     await act(
@@ -2190,7 +2205,7 @@ export function ChildActions({
           return (
             <>
               <TodayToggle quest={a} ctx={ctx} />
-              {!a.done && (
+              {!a.done && a.kind !== "quotidienne" && (
                 <IconButton
                   aria-label={a.pinned ? `Retirer l'épingle de « ${a.title} »` : `Épingler « ${a.title} »`}
                   aria-pressed={!!a.pinned}
@@ -2216,6 +2231,7 @@ export function ChildActions({
           );
         }}
       />
+      <Reorder ctx={ctx} type="quests" items={actions} />
       {editing && (
         <EditPanel key={editing.id} target={actionTarget(editing)} ctx={ctx} onClose={() => setEditingId(null)} />
       )}
@@ -2559,7 +2575,8 @@ import { MISSION_BONUS, QUEST_BONUS, EPIC_BONUS, formatDatePt, getDifficulty } f
 import type { Ctx, Epic, Mission, Project, Quest } from "@/lib/types";
 import { EditableSteps } from "./EditableSteps";
 import { TodayToggle } from "./TodayToggle";
-import { Button, BonusBadge, CategoryBadge, DifficultyBadge, EstimateBadge, IconButton, LinkBadge, ProgressBar, inputClass } from "./ui";
+import { Button, BonusBadge, CategoryBadge, DifficultyBadge, EstimateBadge, IconButton, LinkBadge, ProgressBar, inputClass, Fold } from "./ui";
+import { Reorder } from "./Reorder";
 
 /** Supprime un élément après confirmation. Rien d'autre n'est effacé. */
 export async function removeEntity(ctx: Ctx, url: string, question: string, message: string) {
@@ -2715,6 +2732,7 @@ export function ActionDetail({ quest, ctx, nested = false }: { quest: Quest; ctx
 export function MissionDetail({ mission, ctx, nested = false }: { mission: Mission; ctx: Ctx; nested?: boolean }) {
   const { state, act } = ctx;
   const [newAction, setNewAction] = useState("");
+  const [ritual, setRitual] = useState(false);
   const actions = state.quests.filter((q) => q.missionId === mission.id);
   const project = mission.projectId ? state.projects.find((p) => p.id === mission.projectId) : undefined;
 
@@ -2725,9 +2743,9 @@ export function MissionDetail({ mission, ctx, nested = false }: { mission: Missi
     const ok = await act(
       () =>
         api("/api/quests", {
-          body: { title: t, category: mission.category, difficulty: "facil", missionId: mission.id, date: state.today },
+          body: { title: t, category: mission.category, difficulty: "facil", kind: ritual ? "quotidienne" : "ponctuelle", missionId: mission.id, date: state.today },
         }),
-      "Action ajoutée à la mission ✿",
+      ritual ? "Rituel ajouté à la mission ✿" : "Action ajoutée à la mission ✿",
     );
     if (ok) setNewAction("");
   }
@@ -2772,7 +2790,7 @@ export function MissionDetail({ mission, ctx, nested = false }: { mission: Missi
               <div className="flex min-h-11 min-w-0 flex-1 items-center gap-3 rounded-2xl px-2 py-2 transition hover:bg-blush/40">
                 <CheckBox done={a.done} label={`Cocher l'action « ${a.title} »`} onClick={() => toggleAction(a)} />
                 <span className={`min-w-0 [overflow-wrap:anywhere] text-[15px] font-medium ${a.done ? "text-plum-soft line-through" : "text-plum"}`}>
-                  {a.title}
+                  {a.kind === "quotidienne" ? "↻ " : ""}{a.title}
                 </span>
               </div>
               <TodayToggle quest={a} ctx={ctx} />
@@ -2786,23 +2804,30 @@ export function MissionDetail({ mission, ctx, nested = false }: { mission: Missi
               </IconButton>
             </div>
             <div className="pl-4">
-              <ActionDetail quest={a} ctx={ctx} nested />
+              <Fold key={a.id} id={a.id} steps={a.steps}>
+                <ActionDetail quest={a} ctx={ctx} nested />
+              </Fold>
             </div>
           </li>
         ))}
       </ul>
+      <Reorder ctx={ctx} type="quests" items={actions} />
       {actions.length === 0 && <p className="text-sm text-plum-soft">Aucune action pour le moment.</p>}
 
+      <div className="flex gap-2">
+        <Button variant={ritual ? "ghost" : "soft"} onClick={() => setRitual(false)}>Action</Button>
+        <Button variant={ritual ? "soft" : "ghost"} onClick={() => setRitual(true)}>↻ Rituel</Button>
+      </div>
       <form onSubmit={addAction} className="flex gap-2">
         <input
           className={inputClass}
           value={newAction}
           maxLength={120}
           onChange={(e) => setNewAction(e.target.value)}
-          placeholder="Ajouter une action…"
-          aria-label="Nouvelle action de la mission"
+          placeholder={ritual ? "Ajouter un rituel…" : "Ajouter une action…"}
+          aria-label={ritual ? "Nouveau rituel de la mission" : "Nouvelle action de la mission"}
         />
-        <Button type="submit" variant="ghost" disabled={!newAction.trim()} aria-label="Ajouter l'action">
+        <Button type="submit" variant="ghost" disabled={!newAction.trim()} aria-label={ritual ? "Ajouter le rituel" : "Ajouter l'action"}>
           +
         </Button>
       </form>
@@ -2895,6 +2920,7 @@ export function QuestDetail({ project, ctx, nested = false }: { project: Project
           </li>
         ))}
       </ul>
+      <Reorder ctx={ctx} type="missions" items={missions} />
       {missions.length === 0 && <p className="text-sm text-plum-soft">Aucune mission pour le moment.</p>}
 
       <form onSubmit={addMission} className="flex gap-2">
@@ -2996,6 +3022,7 @@ export function EpicDetail({ epic, ctx, nested = false }: { epic: Epic; ctx: Ctx
           </li>
         ))}
       </ul>
+      <Reorder ctx={ctx} type="projects" items={quests} />
       {quests.length === 0 && <p className="text-sm text-plum-soft">Aucune quête pour le moment.</p>}
 
       <form onSubmit={addQuest} className="flex gap-2">
@@ -3137,7 +3164,6 @@ export function epicTarget(e: Epic): EditTarget {
 
 /** Missions auxquelles une action peut se rattacher (ni un rituel). */
 export function actionLink(ctx: Ctx, q: Quest): LinkChoice | undefined {
-  if (q.kind !== "ponctuelle") return undefined;
   const options = ctx.state.missions
     .filter((m) => m.status === "en_cours" || m.id === q.missionId)
     .map((m) => ({ id: m.id, title: m.title }));
@@ -3269,6 +3295,7 @@ import { Check, Pencil, Trash2, X } from "lucide-react";
 import { api } from "@/lib/api-client";
 import type { Ctx, Quest, Step } from "@/lib/types";
 import { Check3, IconButton, inputClass } from "./ui";
+import { Reorder } from "./Reorder";
 
 /** Sous-étapes d'une Action ou d'un Rituel : cocher, modifier le texte au crayon, supprimer. */
 export function EditableSteps({
@@ -3373,6 +3400,7 @@ export function EditableSteps({
           </li>
         ))}
       </ul>
+      <Reorder ctx={ctx} type="steps" items={quest.steps} />
     </div>
   );
 }
@@ -3389,6 +3417,7 @@ import { EpicDialog, QuestDialog, removeEntity } from "./Detail";
 import { EditPanel, epicTarget } from "./EditPanel";
 import { CategoryPicker, EstimatePicker } from "./Pickers";
 import { BonusBadge, Button, Card, CategoryBadge, EstimateBadge, Eyebrow, IconButton, ProgressBar, inputClass } from "./ui";
+import { Reorder } from "./Reorder";
 
 /** Une Épopée : elle se compose de Quêtes. Son bonus est le plus grand de tous. */
 function EpicCard({ epic, ctx, onOpen, onOpenQuest }: { epic: Epic; ctx: Ctx; onOpen: () => void; onOpenQuest: (id: number) => void }) {
@@ -3460,6 +3489,7 @@ function EpicCard({ epic, ctx, onOpen, onOpenQuest }: { epic: Epic; ctx: Ctx; on
 
       {open && (
         <div className="mt-4 space-y-4">
+          <Reorder ctx={ctx} type="projects" items={quests} />
           {quests.length > 0 ? (
             <ul className="space-y-2">
               {quests.map((p) => (
@@ -3837,7 +3867,7 @@ export function HeaderClock() {
 import { api } from "@/lib/api-client";
 import { getDifficulty, priorityQuest } from "@/lib/rpg";
 import type { Ctx, Step } from "@/lib/types";
-import { Button, Card, CategoryBadge, DifficultyBadge, Eyebrow, LinkBadge, StepsChecklist } from "./ui";
+import { Button, Card, CategoryBadge, DifficultyBadge, Eyebrow, LinkBadge, StepsChecklist, Fold } from "./ui";
 
 /** Mode Focus : uniquement la tâche prioritaire du moment. */
 export function FocusView({ ctx }: { ctx: Ctx }) {
@@ -3886,7 +3916,7 @@ export function FocusView({ ctx }: { ctx: Ctx }) {
           )}
           {quest.steps.length > 0 && (
             <div className="mt-5">
-              <StepsChecklist steps={quest.steps} onToggle={toggleStep} />
+              <Fold key={quest.id} id={quest.id} steps={quest.steps}><StepsChecklist steps={quest.steps} onToggle={toggleStep} /></Fold>
             </div>
           )}
           <Button className="mt-6 w-full" onClick={() => complete(quest.id)}>
@@ -4300,7 +4330,7 @@ import { Check, Coins, Dices, Flame, Pin, Repeat } from "lucide-react";
 import { api } from "@/lib/api-client";
 import { ENERGY, MOODS, SHIELD_MAX, getDifficulty, priorityQuest, rankFor } from "@/lib/rpg";
 import type { Ctx, Quest, Step } from "@/lib/types";
-import { Button, Card, CategoryBadge, DifficultyBadge, Eyebrow, IconButton, LinkBadge, PageHeader, ProgressBar, StepsChecklist, inputClass } from "./ui";
+import { Button, Card, CategoryBadge, DifficultyBadge, Eyebrow, IconButton, LinkBadge, PageHeader, ProgressBar, StepsChecklist, inputClass, Fold } from "./ui";
 import { Pomodoro } from "./Pomodoro";
 
 function Avatar({ name }: { name: string }) {
@@ -4629,7 +4659,7 @@ export function HomeTab({ ctx }: { ctx: Ctx }) {
             </div>
             {next.steps.length > 0 && (
               <div className="mt-4">
-                <StepsChecklist steps={next.steps} onToggle={toggleStep} />
+                <Fold key={next.id} id={next.id} steps={next.steps}><StepsChecklist steps={next.steps} onToggle={toggleStep} /></Fold>
               </div>
             )}
             <div className="mt-5 flex flex-wrap items-center gap-3">
@@ -5153,6 +5183,7 @@ function MissionCard({ mission, ctx, onOpen }: { mission: Mission; ctx: Ctx; onO
   const [editing, setEditing] = useState(false);
   const [open, setOpen] = useState(false);
   const [newAction, setNewAction] = useState("");
+  const [ritual, setRitual] = useState(false);
   const finished = mission.status === "terminé";
   const actions = state.quests.filter((q) => q.missionId === mission.id);
   const quest = mission.projectId ? state.projects.find((p) => p.id === mission.projectId) : undefined;
@@ -5164,7 +5195,7 @@ function MissionCard({ mission, ctx, onOpen }: { mission: Mission; ctx: Ctx; onO
     const ok = await act(
       () =>
         api("/api/quests", {
-          body: { title: t, category: mission.category, difficulty: "facil", missionId: mission.id, date: state.today },
+          body: { title: t, category: mission.category, difficulty: "facil", kind: ritual ? "quotidienne" : "ponctuelle", missionId: mission.id, date: state.today },
         }),
       "Action ajoutée à la mission ✿",
     );
@@ -5237,13 +5268,17 @@ function MissionCard({ mission, ctx, onOpen }: { mission: Mission; ctx: Ctx; onO
           ) : (
             <p className="text-sm text-plum-soft">Aucune action pour le moment.</p>
           )}
+          <div className="flex gap-2">
+            <Button variant={ritual ? "ghost" : "soft"} onClick={() => setRitual(false)}>Action</Button>
+            <Button variant={ritual ? "soft" : "ghost"} onClick={() => setRitual(true)}>↻ Rituel</Button>
+          </div>
           <form onSubmit={addAction} className="flex gap-2">
             <input
               className={inputClass}
               value={newAction}
               maxLength={120}
               onChange={(e) => setNewAction(e.target.value)}
-              placeholder="Ajouter une action…"
+              placeholder={ritual ? "Ajouter un rituel…" : "Ajouter une action…"}
               aria-label="Nouvelle action de la mission"
             />
             <Button type="submit" variant="ghost" disabled={!newAction.trim()} aria-label="Ajouter l'action">
@@ -6009,6 +6044,7 @@ import { MissionDialog, QuestDialog, removeEntity } from "./Detail";
 import { EditPanel, questLink, questTarget } from "./EditPanel";
 import { CategoryPicker, EstimatePicker } from "./Pickers";
 import { BonusBadge, Button, Card, CategoryBadge, CategoryIcon, EstimateBadge, Eyebrow, IconButton, LinkBadge, ProgressBar, inputClass } from "./ui";
+import { Reorder } from "./Reorder";
 
 /** Une Quête : elle se compose de Missions, pas d'Actions directes. */
 function ProjectCard({
@@ -6092,6 +6128,7 @@ function ProjectCard({
 
       {open && (
         <div className="mt-4 space-y-4">
+          <Reorder ctx={ctx} type="missions" items={missions} />
           {missions.length > 0 ? (
             <ul className="space-y-2">
               {missions.map((m) => (
@@ -6351,7 +6388,7 @@ import {
   IconButton,
   LinkBadge,
   PageHeader,
-  inputClass,
+  inputClass, Fold
 } from "./ui";
 
 /** Sous le titre : la Mission ou la Quête dont dépend l'action, visible en un coup d'œil. */
@@ -6448,6 +6485,8 @@ function QuestCard({ quest, ctx, onOpen, inbox = false }: { quest: Quest; ctx: C
         <EditPanel target={actionTarget(quest)} link={actionLink(ctx, quest)} ctx={ctx} onClose={() => setEditing(false)} />
       )}
 
+      {(quest.steps.length > 0 || !(isDone && !isDaily)) && (
+      <Fold id={quest.id} steps={quest.steps}>
       {quest.steps.length > 0 && (
         <div className="mt-3">
           <EditableSteps quest={quest} ctx={ctx} />
@@ -6468,6 +6507,9 @@ function QuestCard({ quest, ctx, onOpen, inbox = false }: { quest: Quest; ctx: C
             +
           </Button>
         </form>
+      )}
+
+      </Fold>
       )}
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
@@ -6546,7 +6588,7 @@ function ActionsView({ ctx, onManageCategories }: { ctx: Ctx; onManageCategories
             category,
             difficulty,
             estimate,
-            missionId: single ? missionId : null,
+            missionId,
             dueDate: single && dueToday ? state.today : null,
             steps,
             date: state.today,
@@ -6635,7 +6677,6 @@ function ActionsView({ ctx, onManageCategories }: { ctx: Ctx; onManageCategories
               />
             </label>
 
-            {kind === "ponctuelle" && openMissions.length > 0 && (
               <label className="block">
                 <span className="mb-2 block text-sm text-plum-soft">Liée à une mission (facultatif)</span>
                 <select
@@ -6643,15 +6684,15 @@ function ActionsView({ ctx, onManageCategories }: { ctx: Ctx; onManageCategories
                   value={missionId ?? ""}
                   onChange={(e) => setMissionId(e.target.value ? Number(e.target.value) : null)}
                 >
-                  <option value="">Aucune : action indépendante</option>
+                  <option value="">Aucune mission</option>
                   {openMissions.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.title}
                     </option>
                   ))}
                 </select>
+                {openMissions.length === 0 && <span className="mt-1 block text-xs text-plum-soft">Aucune mission en cours pour le moment.</span>}
               </label>
-            )}
 
             {kind === "ponctuelle" && (
               <label className="flex min-h-11 cursor-pointer items-center gap-3 text-sm text-plum">
@@ -6899,6 +6940,53 @@ export function QuestsTab({ ctx }: { ctx: Ctx }) {
   );
 }
 
+</script>
+<script type="text/plain" id="m:components/Reorder">
+"use client";
+
+import { useState } from "react";
+import { ArrowDown, ArrowUp } from "lucide-react";
+import { api } from "@/lib/api-client";
+import type { Ctx } from "@/lib/types";
+import { IconButton } from "./ui";
+
+/** Changer l'ordre d'une liste avec des flèches, caché tant qu'on n'en a pas besoin. */
+export function Reorder({ ctx, type, items }: { ctx: Ctx; type: "steps" | "quests" | "missions" | "projects"; items: { id: number; title: string }[] }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  if (items.length < 2) return null;
+
+  async function move(from: number, to: number) {
+    const ids = items.map((i) => i.id);
+    [ids[from], ids[to]] = [ids[to], ids[from]];
+    setBusy(true);
+    await ctx.act(() => api("/api/reorder", { body: { type, ids } }));
+    setBusy(false);
+  }
+
+  return (
+    <div>
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="min-h-10 text-sm text-plum-soft underline">
+        {open ? "Terminer" : "⇅ Changer l'ordre"}
+      </button>
+      {open && (
+        <ul className="mt-1 space-y-1">
+          {items.map((item, i) => (
+            <li key={item.id} className="flex items-center gap-1 rounded-2xl bg-cream px-3 py-1">
+              <span className="min-w-0 flex-1 text-sm text-plum [overflow-wrap:anywhere]">{item.title}</span>
+              <IconButton aria-label={`Monter « ${item.title} »`} disabled={busy || i === 0} onClick={() => move(i, i - 1)}>
+                <ArrowUp className="size-4" aria-hidden />
+              </IconButton>
+              <IconButton aria-label={`Descendre « ${item.title} »`} disabled={busy || i === items.length - 1} onClick={() => move(i, i + 1)}>
+                <ArrowDown className="size-4" aria-hidden />
+              </IconButton>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
 </script>
 <script type="text/plain" id="m:components/ShopTab">
 "use client";
@@ -7513,6 +7601,9 @@ export function useCategory(id: string) {
 <script type="text/plain" id="m:components/ui">
 "use client";
 
+import { useState as useFold } from "react";
+import { ChevronRight } from "lucide-react";
+
 import type { ButtonHTMLAttributes, MouseEvent, ReactNode } from "react";
 import {
   BookOpen,
@@ -7839,6 +7930,27 @@ export function Empty({ children }: { children: ReactNode }) {
     </div>
   );
 }
+
+/** Sous-étapes repliées : la flèche les affiche ou les cache. */
+export function Fold({ id, steps, children }: { id: number | string; steps: { done: boolean }[]; children: React.ReactNode }) {
+  const key = "fold:" + id;
+  const [open, setOpen] = useFold(() => {
+    try { return localStorage.getItem(key) === "1"; } catch { return false; }
+  });
+  const toggle = () => {
+    try { if (open) localStorage.removeItem(key); else localStorage.setItem(key, "1"); } catch {}
+    setOpen(!open);
+  };
+  return (
+    <div className="mt-3">
+      <button type="button" aria-expanded={open} onClick={toggle} className="flex min-h-10 items-center gap-1 text-sm text-plum-soft">
+        <ChevronRight className={`size-4 ${open ? "rotate-90" : ""}`} strokeWidth={1.75} aria-hidden />
+        Sous-étapes{steps.length > 0 ? ` (${steps.filter((s) => s.done).length}/${steps.length})` : ""}
+      </button>
+      {open && <div className="mt-2 space-y-3">{children}</div>}
+    </div>
+  );
+}
 </script>
 <script type="text/plain" id="m:db/schema">
 import { boolean, integer, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
@@ -7862,6 +7974,7 @@ export const hero = pgTable("hero", {
 
 /** Quêtes (grands chantiers) : regroupent des Missions et des chapitres. status: 'en_cours' | 'terminé' */
 export const projects = pgTable("projects", {
+  position: integer("position"),
   id: serial("id").primaryKey(),
   title: text("title").notNull(),
   description: text("description"),
@@ -7881,6 +7994,7 @@ export const projects = pgTable("projects", {
 
 /** Missions : objectifs composés d'Actions, indépendants ou liés à une Quête. status: 'en_cours' | 'terminé' */
 export const missions = pgTable("missions", {
+  position: integer("position"),
   id: serial("id").primaryKey(),
   title: text("title").notNull(),
   category: text("category").notNull().default("pessoal"),
@@ -7900,6 +8014,7 @@ export const missions = pgTable("missions", {
  * kind: 'ponctuelle' (une fois, status pendente/concluida) | 'quotidienne' (rituel, lastDoneDate)
  */
 export const quests = pgTable("quests", {
+  position: integer("position"),
   id: serial("id").primaryKey(),
   title: text("title").notNull(),
   category: text("category").notNull().default("pessoal"),
@@ -7923,6 +8038,7 @@ export const quests = pgTable("quests", {
 
 /** Étapes (micro-passos) d'une quête. */
 export const questSteps = pgTable("quest_steps", {
+  position: integer("position"),
   id: serial("id").primaryKey(),
   questId: integer("quest_id")
     .notNull()
@@ -8946,7 +9062,8 @@ async function syncProject(projectId: number, date: string): Promise<Reward | nu
 export async function syncMission(missionId: number, date: string): Promise<Reward | null> {
   const [m] = await db.select().from(missions).where(eq(missions.id, missionId)).limit(1);
   if (!m) return null;
-  const actions = await db.select({ status: quests.status }).from(quests).where(eq(quests.missionId, missionId));
+  const linked = await db.select({ status: quests.status, kind: quests.kind }).from(quests).where(eq(quests.missionId, missionId));
+  const actions = linked.filter((a) => a.kind !== "quotidienne");
   const allDone = actions.length > 0 && actions.every((a) => a.status === "concluida");
 
   let changed = false;
@@ -9058,6 +9175,23 @@ export async function buildState(today: string): Promise<AppState> {
   ]);
 
   const stepsByQuest = new Map<number, Step[]>();
+  // Ordre choisi par la personne : on ne permute que les éléments d'un même parent.
+  const arrange = <T extends { position?: number | null }>(rows: T[], parent: (row: T) => number | null) => {
+    const groups = new Map<number, number[]>();
+    rows.forEach((row, i) => {
+      const id = parent(row);
+      if (id != null) groups.set(id, [...(groups.get(id) ?? []), i]);
+    });
+    for (const slots of groups.values()) {
+      const sorted = slots.map((i) => rows[i]).sort((a, b) => (a.position ?? 1e9) - (b.position ?? 1e9));
+      slots.forEach((slot, i) => (rows[slot] = sorted[i]));
+    }
+  };
+  arrange(stepRows, (r) => r.questId);
+  arrange(questRows, (r) => r.missionId);
+  arrange(missionRows, (r) => r.projectId);
+  arrange(projectRows, (r) => r.epicId);
+
   for (const s of stepRows) {
     const list = stepsByQuest.get(s.questId) ?? [];
     list.push({ id: s.id, questId: s.questId, title: s.title, done: s.done });
@@ -9088,7 +9222,7 @@ export async function buildState(today: string): Promise<AppState> {
   }));
 
   const missionList: Mission[] = missionRows.map((m) => {
-    const actions = questRows.filter((q) => q.missionId === m.id);
+    const actions = questRows.filter((q) => q.missionId === m.id && q.kind !== "quotidienne");
     return {
       id: m.id,
       title: m.title,
